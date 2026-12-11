@@ -36,6 +36,7 @@ curl -fsSL https://raw.githubusercontent.com/ericmurrayy/hermes-agent/main/scrip
 | `--doctor-only` | Read-only audit + live model-list probe without modifying any file |
 | `--dry-run` | Compute planned `.env`, `config.yaml`, and skill updates without writing |
 | `--import-env <path>` | Merge non-empty variables from another `.env` file (repeatable; never overwrites existing values) |
+| `--auto-discover-env` | Auto-discover `.env`/`.env.local` in WSL home & Windows project folders and import API/service keys (skips `PORT`/`NODE_ENV`) |
 | `--no-import-shell-env` | Skip importing matching API vars from the current shell environment |
 | `--no-probe` | Skip live read-only HTTP `GET` checks (uses curated offline defaults) |
 | `--allow-unverified` | Still wire providers whose read-only probe returned HTTP `401`/`403` |
@@ -54,6 +55,7 @@ When running inside WSL2, the configurator automatically:
 - **Detects WSL2** (`WSL_DISTRO_NAME` / `WSL_INTEROP` / `/proc/version`) and probes both `127.0.0.1` (mirrored networking / WSL-native) and your Windows host gateway IP (NAT networking) to discover **Windows-hosted Ollama (`11434`)** and **LM Studio (`1234`)**.
 - **Parses Windows UTF-8 BOM + CRLF `.env` files** cleanly without corrupting the first variable name.
 - **Accepts Windows or `/mnt/<drive>` paths** in `--import-env` (for example `--import-env "C:\Users\you\project\.env"` or `--import-env /mnt/c/Users/you/project/.env`).
+- **Auto-discovers project `.env` files** with `--auto-discover-env` across both your WSL home (`~/`) and your Windows user profile project folders (`%USERPROFILE%\Projects`, `Desktop`, `Documents`, `code`, `repos`, etc.) without scanning `node_modules` or `AppData`.
 
 ---
 

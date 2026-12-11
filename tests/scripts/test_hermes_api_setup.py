@@ -515,3 +515,70 @@ class TestExpandedProbes:
 
         assert canary not in repr(probe.statuses)
 
+
+class TestAutoDiscoverEnv:
+    def test_discovers_wsl_and_windows_envs_while_filtering_dev_noise(self, tmp_path: Path) -> None:
+        hermes_home = tmp_path / "hermes"
+        hermes_home.mkdir()
+        (hermes_home / ".env").write_text("GROQ_API_KEY=gsk-keep-existing\n", encoding="utf-8")
+
+        linux_home = tmp_path / "linux_home"
+        site_dir = linux_home / "projects" / "my-site"
+        site_dir.mkdir(parents=True)
+        (site_dir / ".env").write_text(
+            "GOOGLE_PLACES_API_KEY=AIzaPlaces\n"
+            "GROQ_API_KEY=gsk-should-not-overwrite\n"
+            "PORT=4321\n"
+            "NODE_ENV=development\n",
+            encoding="utf-8",
+        )
+        (site_dir / ".env.example").write_text("SHOULD_IGNORE=1\n", encoding="utf-8")
+        nm_dir = linux_home / "projects" / "my-site" / "node_modules" / "pkg"
+        nm_dir.mkdir(parents=True)
+        (nm_dir / ".env").write_text("IGNORED_NM_API_KEY=abc\n", encoding="utf-8")
+
+        users_dir = tmp_path / "mnt_c" / "Users"
+        (users_dir / "Public").mkdir(parents=True)
+        win_home = users_dir / "Eric"
+        win_proj = win_home / "Projects" / "hq"
+        win_proj.mkdir(parents=True)
+        (win_proj / ".env").write_text(
+            "SEMRUSH_API_KEY=semrush-from-win\n"
+            "SUPABASE_URL=https://hq.supabase.co\n"
+            "PORT=3000\n",
+            encoding="utf-8",
+        )
+        appdata_dir = win_home / "AppData" / "Local"
+        appdata_dir.mkdir(parents=True)
+        (appdata_dir / ".env").write_text("IGNORED_APPDATA_API_KEY=xyz\n", encoding="utf-8")
+
+        with patch.object(setup_mod, "is_wsl", return_value=True):
+            with patch.object(setup_mod.subprocess, "run", side_effect=OSError("no cmd.exe")):
+                detected_win = setup_mod.get_wsl_windows_user_home(mnt_users_dir=users_dir)
+            assert detected_win == win_home
+
+            discovered = setup_mod.discover_local_env_files(
+                hermes_home, linux_home=linux_home, windows_home=win_home
+            )
+
+        assert discovered == sorted([
+            (site_dir / ".env").resolve(),
+            (win_proj / ".env").resolve(),
+        ])
+
+        res = setup_mod.sync_and_normalize_dotenv(
+            hermes_home / ".env",
+            auto_import_env_paths=discovered,
+            import_shell_env=False,
+        )
+
+        assert res.env_map["GROQ_API_KEY"] == "gsk-keep-existing"
+        assert res.env_map["GOOGLE_PLACES_API_KEY"] == "AIzaPlaces"
+        assert res.env_map["SEMRUSH_API_KEY"] == "semrush-from-win"
+        assert res.env_map["SUPABASE_URL"] == "https://hq.supabase.co"
+        assert "PORT" not in res.env_map
+        assert "NODE_ENV" not in res.env_map
+        assert "IGNORED_NM_API_KEY" not in res.env_map
+        assert "IGNORED_APPDATA_API_KEY" not in res.env_map
+
+

@@ -195,6 +195,34 @@ SHELL_IMPORT_PATTERN = re.compile(
     r"^(?:.*_(?:API_KEY|API_TOKEN|ACCESS_TOKEN|SECRET_KEY|WEBHOOK_URL)|SUPABASE_.*|PUBLIC_.*)$"
 )
 
+DISCOVERED_NOISE_VARS: frozenset[str] = frozenset({
+    "PORT", "HOST", "NODE_ENV", "DEBUG", "LOG_LEVEL", "TZ", "CI",
+    "NEXT_TELEMETRY_DISABLED", "VITE_PORT", "ASTRO_TELEMETRY_DISABLED",
+})
+
+DISCOVERED_ENV_PATTERN = re.compile(
+    r"^(?:.*_(?:API_KEY|API_TOKEN|ACCESS_TOKEN|SECRET_KEY|CLIENT_SECRET|CLIENT_ID|WEBHOOK_URL|WEBHOOK|ENDPOINT)|"
+    r"SUPABASE_.*|GOOGLE_PLACE.*|GOOGLE_MAPS.*|PUBLIC_GOOGLE_.*|SEMRUSH_.*|JOBBER_.*|"
+    r"STRIPE_.*|SEVALLA_.*|CLOUDFLARE_.*|NOTION_.*|LINEAR_.*|RESEND_.*|TWILIO_.*|"
+    r"ZAPIER_.*|PUBLIC_BOOKING_.*|PUBLIC_LEAD_.*)$"
+)
+
+DISCOVER_SKIP_DIRS: frozenset[str] = frozenset({
+    ".git", ".hg", ".svn", "node_modules", ".venv", "venv", "__pycache__",
+    ".cache", ".local", ".npm", ".nvm", ".cargo", ".rustup", ".gradle",
+    ".android", ".docker", ".vscode-server", ".cursor-server", ".antigravity",
+    ".gemini", ".hermes", "dist", "build", ".next", ".astro", "target", "vendor",
+})
+
+WINDOWS_PROJECT_DIR_NAMES: frozenset[str] = frozenset({
+    "desktop", "documents", "projects", "code", "repos", "dev",
+    "github", "workspace", "workspaces", "source", "src",
+})
+
+WINDOWS_SYSTEM_USER_DIRS: frozenset[str] = frozenset({
+    "public", "default", "default user", "all users", "desktop.ini",
+})
+
 # Env var names matching this are treated as secrets and omitted from terminal.client_env_passthrough.
 SECRET_NAME_PATTERN = re.compile(
     r"(?:^|_)(?:TOKEN|KEY|SECRET|PASSWORD|PASSWD|AUTH|DSN|WEBHOOK|CREDS|CREDENTIAL|BEARER|COOKIE|PAT|APIKEY)(?:$|_)",
@@ -425,6 +453,121 @@ def get_wsl_windows_host_ip() -> str | None:
     return None
 
 
+def get_wsl_windows_user_home(mnt_users_dir: Path | None = None) -> Path | None:
+    """Resolve the active Windows user profile directory inside WSL (/mnt/c/Users/<user>)."""
+    if not is_wsl():
+        return None
+    try:
+        res = subprocess.run(
+            ["cmd.exe", "/c", "echo", "%USERPROFILE%"],
+            capture_output=True,
+            text=True,
+            timeout=2,
+        )
+        raw = res.stdout.strip().splitlines()[0].strip() if res.returncode == 0 and res.stdout.strip() else ""
+        if raw and re.match(r"^[A-Za-z]:[\\/]", raw):
+            resolved = resolve_import_path(raw)
+            if resolved.is_dir():
+                return resolved
+    except Exception:
+        pass
+
+    users_root = mnt_users_dir or Path("/mnt/c/Users")
+    if users_root.is_dir():
+        try:
+            candidates = [
+                p
+                for p in users_root.iterdir()
+                if p.is_dir() and p.name.lower() not in WINDOWS_SYSTEM_USER_DIRS
+            ]
+            if len(candidates) == 1:
+                return candidates[0]
+        except OSError:
+            pass
+    return None
+
+
+def discover_local_env_files(
+    hermes_home: Path,
+    *,
+    max_files: int = 50,
+    linux_home: Path | None = None,
+    windows_home: Path | None = None,
+) -> list[Path]:
+    """Safely discover .env and .env.local project files in WSL home and Windows host folders."""
+    hermes_env_resolved = (hermes_home / ".env").resolve()
+    found: set[Path] = set()
+
+    def _record(candidate: Path) -> None:
+        if len(found) >= max_files:
+            return
+        try:
+            if not candidate.is_file():
+                return
+            resolved = candidate.resolve()
+            if resolved != hermes_env_resolved:
+                found.add(resolved)
+        except OSError:
+            pass
+
+    # 1. Bounded walk (max depth 3) of WSL/Linux home directory
+    home_dir = (linux_home or Path.home()).resolve()
+    if home_dir.is_dir():
+        for root_str, dirs, files in os.walk(home_dir, followlinks=False):
+            root_path = Path(root_str)
+            try:
+                rel_parts = root_path.relative_to(home_dir).parts
+            except ValueError:
+                rel_parts = ()
+            depth = len(rel_parts)
+            dirs[:] = [d for d in sorted(dirs) if d not in DISCOVER_SKIP_DIRS]
+            if depth >= 3:
+                dirs[:] = []
+            for fname in sorted(files):
+                if fname in (".env", ".env.local"):
+                    _record(root_path / fname)
+            if len(found) >= max_files:
+                break
+
+    # 2. Fast shallow scan (depth <= 2) of selected Windows user profile folders under WSL
+    if is_wsl():
+        win_home = windows_home if windows_home is not None else get_wsl_windows_user_home()
+        if win_home is not None and win_home.is_dir():
+            try:
+                top_dirs = sorted(win_home.iterdir())
+            except OSError:
+                top_dirs = []
+            for sub in top_dirs:
+                if len(found) >= max_files:
+                    break
+                try:
+                    if not sub.is_dir():
+                        continue
+                except OSError:
+                    continue
+                low = sub.name.lower()
+                if low not in WINDOWS_PROJECT_DIR_NAMES and "murray" not in low and "hermes" not in low:
+                    continue
+                for fname in (".env", ".env.local"):
+                    _record(sub / fname)
+                try:
+                    children = sorted(sub.iterdir())
+                except OSError:
+                    children = []
+                for child in children:
+                    if len(found) >= max_files:
+                        break
+                    try:
+                        if not child.is_dir() or child.name in DISCOVER_SKIP_DIRS:
+                            continue
+                    except OSError:
+                        continue
+                    for fname in (".env", ".env.local"):
+                        _record(child / fname)
+
+    return sorted(found)[:max_files]
+
+
 def resolve_import_path(raw: str) -> Path:
     """Resolve an import path, converting Windows drive paths when running inside WSL."""
     cleaned = raw.strip()
@@ -517,6 +660,23 @@ def _should_import_shell_var(name: str, value: str, shell_env: dict[str, str]) -
     return bool(SHELL_IMPORT_PATTERN.match(name))
 
 
+def _should_import_discovered_var(name: str, value: str, shell_env: dict[str, str]) -> bool:
+    if not is_usable_secret(value):
+        return False
+    upper = name.strip().upper()
+    if (
+        upper in DISCOVERED_NOISE_VARS
+        or upper in SHELL_IMPORT_EXACT_EXCLUDE
+        or upper.startswith(SHELL_IMPORT_PREFIX_EXCLUDE)
+    ):
+        return False
+    if upper in KNOWN_HERMES_ENV_VARS:
+        if upper in {"GH_TOKEN", "GITHUB_TOKEN"} and _looks_like_proxy_gh_token(value, shell_env):
+            return False
+        return True
+    return bool(DISCOVERED_ENV_PATTERN.match(upper))
+
+
 @dataclass
 class DotenvSyncResult:
     env_map: dict[str, str]
@@ -531,6 +691,7 @@ def sync_and_normalize_dotenv(
     dotenv_path: Path,
     import_env_paths: Iterable[Path] = (),
     *,
+    auto_import_env_paths: Iterable[Path] = (),
     import_shell_env: bool = True,
     shell_env: dict[str, str] | None = None,
 ) -> DotenvSyncResult:
@@ -551,12 +712,19 @@ def sync_and_normalize_dotenv(
             added_keys.append(key)
         return True
 
-    # 1. Import from external .env files
+    # 1. Import from explicit external .env files
     for ext_path in import_env_paths:
         ext_map, _ = parse_dotenv_file(ext_path)
         for k, v in ext_map.items():
             if _add_if_missing(k, v):
                 imported_from_files[k] = str(ext_path)
+
+    # 1b. Import API/service credentials from auto-discovered .env files (skip dev noise)
+    for auto_path in auto_import_env_paths:
+        ext_map, _ = parse_dotenv_file(auto_path)
+        for k, v in ext_map.items():
+            if _should_import_discovered_var(k, v, env_source) and _add_if_missing(k, v):
+                imported_from_files[k] = str(auto_path)
 
     # 2. Import matching API vars from shell environment
     if import_shell_env:
@@ -1859,6 +2027,7 @@ def build_summary_payload(
     probe: ProbeReport,
     installed_extras: list[str],
     mode: str,
+    discovered_env_files: list[str] | None = None,
 ) -> dict[str, Any]:
     missing_free = [
         {"var": var, "service": desc, "url": url}
@@ -1885,6 +2054,7 @@ def build_summary_payload(
         "image_gen_provider": (cfg_res.config.get("image_gen") or {}).get("provider") or "auto",
         "passthrough_vars": cfg_res.passthrough_vars,
         "client_passthrough_vars": cfg_res.client_passthrough_vars,
+        "discovered_env_files": list(discovered_env_files or []),
         "imported_from_files": sorted(dotenv_res.imported_from_files.keys()),
         "imported_from_shell": dotenv_res.imported_from_shell,
         "normalized_aliases": [f"{a}->{c}" for a, c in dotenv_res.normalized_aliases],
@@ -1926,6 +2096,8 @@ def print_human_report(summary: dict[str, Any]) -> None:
 
     if summary["normalized_aliases"]:
         print(f"Normalized aliases: {', '.join(summary['normalized_aliases'])}")
+    if summary.get("discovered_env_files"):
+        print(f"Discovered .env:    {', '.join(summary['discovered_env_files'])}")
     if summary["imported_from_files"]:
         print(f"Imported from file: {', '.join(summary['imported_from_files'])}")
     if summary["imported_from_shell"]:
@@ -1981,6 +2153,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=[],
         type=str,
         help="Additional .env file to merge non-empty variables from (repeatable; supports Windows paths under WSL).",
+    )
+    parser.add_argument(
+        "--auto-discover-env",
+        action="store_true",
+        default=False,
+        help="Auto-discover project .env/.env.local files in home and WSL Windows user folders and import API keys.",
     )
     parser.add_argument(
         "--import-shell-env",
@@ -2057,9 +2235,11 @@ def main(argv: list[str] | None = None) -> int:
     skill_path = hermes_home / "skills" / SKILL_DIR_NAME / "SKILL.md"
 
     import_paths = [resolved for p in args.import_env if (resolved := resolve_import_path(p)).exists()]
+    discovered_env_paths = discover_local_env_files(hermes_home) if args.auto_discover_env else []
     dotenv_res = sync_and_normalize_dotenv(
         dotenv_path,
         import_env_paths=import_paths,
+        auto_import_env_paths=discovered_env_paths,
         import_shell_env=args.import_shell_env,
     )
 
@@ -2114,6 +2294,7 @@ def main(argv: list[str] | None = None) -> int:
         probe=probe,
         installed_extras=installed_extras,
         mode=mode,
+        discovered_env_files=[str(p) for p in discovered_env_paths],
     )
     if args.json:
         print(json.dumps(summary, indent=2))
