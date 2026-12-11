@@ -384,11 +384,73 @@ def _format_env_line(key: str, value: str) -> str:
     return f"{key}={value}"
 
 
+def is_wsl() -> bool:
+    """Return True when running inside Windows Subsystem for Linux (WSL1/WSL2)."""
+    if os.environ.get("WSL_DISTRO_NAME") or os.environ.get("WSL_INTEROP"):
+        return True
+    try:
+        proc_ver = Path("/proc/version").read_text(encoding="utf-8", errors="ignore").lower()
+        return "microsoft" in proc_ver or "wsl" in proc_ver
+    except OSError:
+        return False
+
+
+def get_wsl_windows_host_ip() -> str | None:
+    """Discover the Windows host IP reachable from WSL2 (for NAT networking mode)."""
+    if not is_wsl():
+        return None
+    try:
+        res = subprocess.run(
+            ["ip", "route", "show", "default"],
+            capture_output=True,
+            text=True,
+            timeout=2,
+        )
+        if res.returncode == 0:
+            match = re.search(r"\bvia\s+(\d{1,3}(?:\.\d{1,3}){3})\b", res.stdout)
+            if match:
+                return match.group(1)
+    except Exception:
+        pass
+    try:
+        resolv = Path("/etc/resolv.conf").read_text(encoding="utf-8", errors="ignore")
+        for line in resolv.splitlines():
+            stripped = line.strip()
+            if stripped.startswith("nameserver "):
+                candidate = stripped.split()[1].strip()
+                if re.match(r"^\d{1,3}(?:\.\d{1,3}){3}$", candidate) and not candidate.startswith("127."):
+                    return candidate
+    except OSError:
+        pass
+    return None
+
+
+def resolve_import_path(raw: str) -> Path:
+    """Resolve an import path, converting Windows drive paths when running inside WSL."""
+    cleaned = raw.strip()
+    if is_wsl() and re.match(r"^[A-Za-z]:[\\/]", cleaned):
+        try:
+            res = subprocess.run(
+                ["wslpath", "-u", cleaned],
+                capture_output=True,
+                text=True,
+                timeout=2,
+            )
+            if res.returncode == 0 and res.stdout.strip():
+                return Path(res.stdout.strip()).resolve()
+        except Exception:
+            pass
+        drive = cleaned[0].lower()
+        rest = cleaned[2:].lstrip("\\/").replace("\\", "/")
+        return Path(f"/mnt/{drive}/{rest}").resolve()
+    return Path(cleaned).expanduser().resolve()
+
+
 def parse_dotenv_file(path: Path) -> tuple[dict[str, str], list[str]]:
-    """Parse a .env file into (key -> value, raw lines)."""
+    """Parse a .env file (handling Windows UTF-8 BOM and CRLF) into (key -> value, raw lines)."""
     if not path.exists():
         return {}, []
-    raw_lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    raw_lines = path.read_text(encoding="utf-8-sig", errors="replace").splitlines()
     parsed: dict[str, str] = {}
     for line in raw_lines:
         stripped = line.strip()
@@ -697,9 +759,17 @@ def probe_endpoints(env_map: dict[str, str], *, enabled: bool = True, timeout: f
     status, payload, err = _http_get_json("https://openrouter.ai/api/v1/models", timeout=timeout)
     if status == 200 and isinstance(payload, dict):
         report.openrouter_free_models = select_openrouter_free_models(payload)
-        report.statuses["openrouter_catalog"] = {"ok": True, "count": len(payload.get("data") or [])}
+        report.statuses["openrouter_catalog"] = {
+            "ok": True,
+            "status_code": status,
+            "count": len(payload.get("data") or []),
+        }
     else:
-        report.statuses["openrouter_catalog"] = {"ok": False, "error": err or f"HTTP {status}"}
+        report.statuses["openrouter_catalog"] = {
+            "ok": False,
+            "status_code": status,
+            "error": err or f"HTTP {status}",
+        }
 
     # Check OpenRouter key validity if present
     or_key = env_map.get("OPENROUTER_API_KEY") or (
@@ -715,11 +785,12 @@ def probe_endpoints(env_map: dict[str, str], *, enabled: bool = True, timeout: f
             data = key_info.get("data") if isinstance(key_info.get("data"), dict) else {}
             report.statuses["openrouter"] = {
                 "ok": True,
+                "status_code": st,
                 "is_free_tier": data.get("is_free_tier"),
                 "limit_remaining": data.get("limit_remaining"),
             }
         else:
-            report.statuses["openrouter"] = {"ok": False, "error": err or f"HTTP {st}"}
+            report.statuses["openrouter"] = {"ok": False, "status_code": st, "error": err or f"HTTP {st}"}
 
     # 2. Anthropic
     ant_key = env_map.get("ANTHROPIC_API_KEY") or env_map.get("ANTHROPIC_TOKEN")
@@ -731,7 +802,7 @@ def probe_endpoints(env_map: dict[str, str], *, enabled: bool = True, timeout: f
             timeout=timeout,
         )
         models = [m.get("id", "") for m in (data or {}).get("data", []) if isinstance(m, dict)] if st == 200 else []
-        report.statuses["anthropic"] = {"ok": st == 200, "models": models[:10], "error": err}
+        report.statuses["anthropic"] = {"ok": st == 200, "status_code": st, "models": models[:10], "error": err}
 
     # 3. OpenAI direct (only if non-OpenRouter key)
     oai_key = env_map.get("OPENAI_API_KEY", "")
@@ -744,7 +815,12 @@ def probe_endpoints(env_map: dict[str, str], *, enabled: bool = True, timeout: f
         )
         models = [m.get("id", "") for m in (data or {}).get("data", []) if isinstance(m, dict)] if st == 200 else []
         picked = _pick_preferred_model(models, ("gpt-4.1", "gpt-5", "gpt-4o"))
-        report.statuses["openai-direct"] = {"ok": st == 200, "recommended_model": picked, "error": err}
+        report.statuses["openai-direct"] = {
+            "ok": st == 200,
+            "status_code": st,
+            "recommended_model": picked,
+            "error": err,
+        }
 
     # 4. Google Gemini
     gem_key = env_map.get("GEMINI_API_KEY") or env_map.get("GOOGLE_API_KEY")
@@ -760,28 +836,36 @@ def probe_endpoints(env_map: dict[str, str], *, enabled: bool = True, timeout: f
             if isinstance(m, dict)
         ] if st == 200 else []
         picked = _pick_preferred_model(raw_models, ("gemini-2.5-flash", "gemini-2.5-pro", "gemini-3-flash"))
-        report.statuses["gemini"] = {"ok": st == 200, "recommended_model": picked, "error": err}
+        report.statuses["gemini"] = {"ok": st == 200, "status_code": st, "recommended_model": picked, "error": err}
 
     # 5. OpenAI-compatible Bearer /v1/models providers
-    openai_compat_probes: tuple[tuple[str, str, str, tuple[str, ...]], ...] = (
-        ("groq", "GROQ_API_KEY", (env_map.get("GROQ_BASE_URL") or "https://api.groq.com/openai/v1").rstrip("/"),
+    openai_compat_probes: tuple[tuple[str, tuple[str, ...], str, tuple[str, ...]], ...] = (
+        ("groq", ("GROQ_API_KEY",), (env_map.get("GROQ_BASE_URL") or "https://api.groq.com/openai/v1").rstrip("/"),
          ("llama-3.3-70b-versatile", "qwen/qwen3-32b", "openai/gpt-oss-120b", "llama-3.1-8b-instant")),
-        ("nvidia", "NVIDIA_API_KEY", (env_map.get("NVIDIA_BASE_URL") or "https://integrate.api.nvidia.com/v1").rstrip("/"),
+        ("nvidia", ("NVIDIA_API_KEY",), (env_map.get("NVIDIA_BASE_URL") or "https://integrate.api.nvidia.com/v1").rstrip("/"),
          ("meta/llama-3.3-70b-instruct", "nvidia/llama-3.1-nemotron-ultra-253b-v1", "nvidia/llama-3.1-nemotron-70b-instruct")),
-        ("deepseek", "DEEPSEEK_API_KEY", (env_map.get("DEEPSEEK_BASE_URL") or "https://api.deepseek.com").rstrip("/"),
+        ("deepseek", ("DEEPSEEK_API_KEY",), (env_map.get("DEEPSEEK_BASE_URL") or "https://api.deepseek.com").rstrip("/"),
          ("deepseek-chat", "deepseek-reasoner")),
-        ("cerebras", "CEREBRAS_API_KEY", "https://api.cerebras.ai/v1",
+        ("cerebras", ("CEREBRAS_API_KEY",), "https://api.cerebras.ai/v1",
          ("llama-3.3-70b", "qwen-3-32b", "llama3.1-8b")),
-        ("sambanova", "SAMBANOVA_API_KEY", "https://api.sambanova.ai/v1",
+        ("sambanova", ("SAMBANOVA_API_KEY",), "https://api.sambanova.ai/v1",
          ("Meta-Llama-3.3-70B-Instruct", "Qwen3-32B", "DeepSeek-V3-0324")),
-        ("mistral", "MISTRAL_API_KEY", (env_map.get("MISTRAL_BASE_URL") or "https://api.mistral.ai/v1").rstrip("/"),
+        ("mistral", ("MISTRAL_API_KEY",), (env_map.get("MISTRAL_BASE_URL") or "https://api.mistral.ai/v1").rstrip("/"),
          ("mistral-small-latest", "mistral-large-latest", "codestral-latest")),
-        ("together", "TOGETHER_API_KEY", "https://api.together.xyz/v1",
+        ("together", ("TOGETHER_API_KEY",), "https://api.together.xyz/v1",
          ("meta-llama/Llama-3.3-70B-Instruct-Turbo", "Qwen/Qwen2.5-72B-Instruct-Turbo")),
+        ("xai", ("XAI_API_KEY",), (env_map.get("XAI_BASE_URL") or "https://api.x.ai/v1").rstrip("/"),
+         ("grok-3", "grok-3-mini", "grok-2")),
+        ("zai", ("GLM_API_KEY", "ZAI_API_KEY", "Z_AI_API_KEY"),
+         (env_map.get("GLM_BASE_URL") or "https://api.z.ai/api/paas/v4").rstrip("/"),
+         ("glm-5", "glm-4.5", "glm-4")),
+        ("kimi-coding", ("KIMI_API_KEY", "KIMI_CODING_API_KEY"),
+         (env_map.get("KIMI_BASE_URL") or "https://api.moonshot.ai/v1").rstrip("/"),
+         ("kimi-k2.5", "moonshot-v1-8k")),
     )
-    for pid, env_var, base_url, prefs in openai_compat_probes:
-        key = env_map.get(env_var, "")
-        if not is_usable_secret(key):
+    for pid, env_vars, base_url, prefs in openai_compat_probes:
+        key = next((env_map.get(v, "") for v in env_vars if is_usable_secret(env_map.get(v))), "")
+        if not key:
             continue
         st, data, err = _http_get_json(
             f"{base_url}/models",
@@ -791,6 +875,7 @@ def probe_endpoints(env_map: dict[str, str], *, enabled: bool = True, timeout: f
         models = [m.get("id", "") for m in (data or {}).get("data", []) if isinstance(m, dict)] if st == 200 else []
         report.statuses[pid] = {
             "ok": st == 200,
+            "status_code": st,
             "recommended_model": _pick_preferred_model(models, prefs),
             "error": err,
         }
@@ -803,7 +888,7 @@ def probe_endpoints(env_map: dict[str, str], *, enabled: bool = True, timeout: f
             headers={"Authorization": f"Bearer {hf_key}"},
             timeout=timeout,
         )
-        report.statuses["huggingface"] = {"ok": st == 200, "error": err}
+        report.statuses["huggingface"] = {"ok": st == 200, "status_code": st, "error": err}
 
     # 7. GitHub Models (catalog GET check — never sends inference tokens)
     gh_models_key = env_map.get("GITHUB_MODELS_TOKEN", "")
@@ -817,38 +902,120 @@ def probe_endpoints(env_map: dict[str, str], *, enabled: bool = True, timeout: f
         )
         ok = st == 200
         report.github_models_verified = ok and is_usable_secret(gh_models_key)
-        report.statuses["github-models"] = {"ok": ok, "error": err}
+        report.statuses["github-models"] = {"ok": ok, "status_code": st, "error": err}
 
-    # 8. Local Ollama
-    ollama_host = (env_map.get("OLLAMA_HOST") or "http://127.0.0.1:11434").rstrip("/")
-    if not ollama_host.startswith(("http://", "https://")):
-        ollama_host = f"http://{ollama_host}"
-    st, data, _ = _http_get_json(f"{ollama_host}/api/tags", timeout=min(timeout, 2.0))
-    if st == 200 and isinstance(data, dict):
-        tags = [m.get("name", "") for m in data.get("models") or [] if isinstance(m, dict)]
-        usable_tags = [t for t in tags if t and not _is_embedding_model(t)]
-        if usable_tags:
-            report.ollama_models = usable_tags
-            report.ollama_base_url = f"{ollama_host}/v1"
-            report.statuses["ollama-local"] = {
-                "ok": True,
-                "recommended_model": _pick_preferred_model(
-                    usable_tags,
-                    ("qwen3", "qwen2.5-coder", "qwen2.5", "glm-4", "gemma4", "gemma3", "llama3.3", "llama3.1", "mistral"),
-                ),
-            }
+    # 8. Tool, Voice, and Business API Read-Only Probes
+    el_key = env_map.get("ELEVENLABS_API_KEY", "")
+    if is_usable_secret(el_key):
+        st, _, err = _http_get_json(
+            "https://api.elevenlabs.io/v1/user",
+            headers={"xi-api-key": el_key},
+            timeout=timeout,
+        )
+        report.statuses["elevenlabs"] = {"ok": st == 200, "status_code": st, "error": err}
 
-    # 9. Local LM Studio
-    lm_base = (env_map.get("LM_BASE_URL") or "http://127.0.0.1:1234/v1").rstrip("/")
+    brave_key = env_map.get("BRAVE_SEARCH_API_KEY", "")
+    if is_usable_secret(brave_key):
+        st, _, err = _http_get_json(
+            "https://api.search.brave.com/res/v1/web/search?q=hermes&count=1",
+            headers={"X-Subscription-Token": brave_key},
+            timeout=timeout,
+        )
+        report.statuses["brave-search"] = {"ok": st == 200, "status_code": st, "error": err}
+
+    fc_key = env_map.get("FIRECRAWL_API_KEY", "")
+    if is_usable_secret(fc_key):
+        st, _, err = _http_get_json(
+            "https://api.firecrawl.dev/v2/team/credit-usage",
+            headers={"Authorization": f"Bearer {fc_key}"},
+            timeout=timeout,
+        )
+        report.statuses["firecrawl"] = {"ok": st == 200, "status_code": st, "error": err}
+
+    sb_url = (env_map.get("SUPABASE_URL") or "").strip().rstrip("/")
+    sb_key = env_map.get("SUPABASE_SERVICE_ROLE_KEY") or env_map.get("SUPABASE_ANON_KEY") or ""
+    if is_usable_secret(sb_url) and is_usable_secret(sb_key) and sb_url.startswith(("http://", "https://")):
+        st, _, err = _http_get_json(
+            f"{sb_url}/rest/v1/",
+            headers={"apikey": sb_key, "Authorization": f"Bearer {sb_key}"},
+            timeout=timeout,
+        )
+        report.statuses["supabase"] = {"ok": st == 200, "status_code": st, "error": err}
+
+    stripe_key = env_map.get("STRIPE_SECRET_KEY") or env_map.get("STRIPE_API_KEY") or ""
+    if is_usable_secret(stripe_key):
+        st, _, err = _http_get_json(
+            "https://api.stripe.com/v1/balance",
+            headers={"Authorization": f"Bearer {stripe_key}"},
+            timeout=timeout,
+        )
+        report.statuses["stripe"] = {"ok": st == 200, "status_code": st, "error": err}
+
+    gp_key = env_map.get("GOOGLE_PLACES_API_KEY", "")
+    gp_id = (env_map.get("GOOGLE_PLACE_ID") or "").strip()
+    if is_usable_secret(gp_key) and is_usable_secret(gp_id):
+        st, _, err = _http_get_json(
+            f"https://places.googleapis.com/v1/places/{gp_id}",
+            headers={"X-Goog-Api-Key": gp_key, "X-Goog-FieldMask": "id"},
+            timeout=timeout,
+        )
+        report.statuses["google-places"] = {"ok": st == 200, "status_code": st, "error": err}
+
+    # 9. Local Ollama (loopback + Windows host IP under WSL2 NAT mode)
+    wsl_host_ip = get_wsl_windows_host_ip() if is_wsl() else None
+    ollama_candidates: list[str] = []
+    if is_usable_secret(env_map.get("OLLAMA_HOST")):
+        oh = env_map["OLLAMA_HOST"].strip().rstrip("/")
+        if not oh.startswith(("http://", "https://")):
+            oh = f"http://{oh}"
+        ollama_candidates.append(oh)
+    for cand in (
+        "http://127.0.0.1:11434",
+        f"http://{wsl_host_ip}:11434" if wsl_host_ip else "",
+    ):
+        if cand and cand not in ollama_candidates:
+            ollama_candidates.append(cand)
+
+    for ollama_host in ollama_candidates:
+        st, data, _ = _http_get_json(f"{ollama_host}/api/tags", timeout=min(timeout, 2.0))
+        if st == 200 and isinstance(data, dict):
+            tags = [m.get("name", "") for m in data.get("models") or [] if isinstance(m, dict)]
+            usable_tags = [t for t in tags if t and not _is_embedding_model(t)]
+            if usable_tags:
+                report.ollama_models = usable_tags
+                report.ollama_base_url = f"{ollama_host}/v1"
+                report.statuses["ollama-local"] = {
+                    "ok": True,
+                    "status_code": 200,
+                    "recommended_model": _pick_preferred_model(
+                        usable_tags,
+                        ("qwen3", "qwen2.5-coder", "qwen2.5", "glm-4", "gemma4", "gemma3", "llama3.3", "llama3.1", "mistral"),
+                    ),
+                }
+                break
+
+    # 10. Local LM Studio (loopback + Windows host IP under WSL2 NAT mode)
+    lm_candidates: list[str] = []
+    if is_usable_secret(env_map.get("LM_BASE_URL")):
+        lm_candidates.append(env_map["LM_BASE_URL"].strip().rstrip("/"))
+    for cand in (
+        "http://127.0.0.1:1234/v1",
+        f"http://{wsl_host_ip}:1234/v1" if wsl_host_ip else "",
+    ):
+        if cand and cand not in lm_candidates:
+            lm_candidates.append(cand)
+
     lm_headers = {"Authorization": f"Bearer {env_map['LM_API_KEY']}"} if is_usable_secret(env_map.get("LM_API_KEY")) else None
-    st, data, _ = _http_get_json(f"{lm_base}/models", headers=lm_headers, timeout=min(timeout, 2.0))
-    if st == 200 and isinstance(data, dict):
-        lms = [m.get("id", "") for m in data.get("data") or [] if isinstance(m, dict)]
-        usable_lms = [m for m in lms if m and not _is_embedding_model(m)]
-        if usable_lms:
-            report.lmstudio_models = usable_lms
-            report.lmstudio_base_url = lm_base
-            report.statuses["lmstudio"] = {"ok": True, "recommended_model": usable_lms[0]}
+    for lm_base in lm_candidates:
+        st, data, _ = _http_get_json(f"{lm_base}/models", headers=lm_headers, timeout=min(timeout, 2.0))
+        if st == 200 and isinstance(data, dict):
+            lms = [m.get("id", "") for m in data.get("data") or [] if isinstance(m, dict)]
+            usable_lms = [m for m in lms if m and not _is_embedding_model(m)]
+            if usable_lms:
+                report.lmstudio_models = usable_lms
+                report.lmstudio_base_url = lm_base
+                report.statuses["lmstudio"] = {"ok": True, "status_code": 200, "recommended_model": usable_lms[0]}
+                break
 
     return report
 
@@ -966,6 +1133,25 @@ class ConfigBuildResult:
     client_passthrough_vars: list[str]
     fallback_chain: list[dict[str, str]]
     active_web_keys: list[str]
+    skipped_unverified: list[str] = field(default_factory=list)
+
+
+_PROBE_KEY_ALIASES: dict[str, str] = {
+    "google": "gemini",
+    "glm": "zai",
+    "kimi": "kimi-coding",
+    "openai-api": "openai-direct",
+}
+
+
+def _provider_failed_auth(provider: str, probe: ProbeReport) -> bool:
+    """Return True only when a live probe explicitly failed authentication (HTTP 401/403)."""
+    p = provider.strip().lower()
+    mapped = _PROBE_KEY_ALIASES.get(p, p)
+    entry = probe.statuses.get(mapped) or probe.statuses.get(p)
+    if not isinstance(entry, dict) or entry.get("ok"):
+        return False
+    return entry.get("status_code") in (401, 403)
 
 
 def _provider_has_credentials(
@@ -974,9 +1160,13 @@ def _provider_has_credentials(
     auth_providers: set[str],
     config_providers: dict[str, Any],
     probe: ProbeReport,
+    *,
+    allow_unverified: bool = False,
 ) -> bool:
     p = provider.strip().lower()
     if not p or p == "auto":
+        return False
+    if not allow_unverified and _provider_failed_auth(p, probe):
         return False
     if p in auth_providers:
         return True
@@ -999,7 +1189,11 @@ def _provider_has_credentials(
     if p == "xai":
         return is_usable_secret(env_map.get("XAI_API_KEY"))
     if p in ("zai", "glm"):
-        return is_usable_secret(env_map.get("GLM_API_KEY")) or is_usable_secret(env_map.get("ZAI_API_KEY"))
+        return (
+            is_usable_secret(env_map.get("GLM_API_KEY"))
+            or is_usable_secret(env_map.get("ZAI_API_KEY"))
+            or is_usable_secret(env_map.get("Z_AI_API_KEY"))
+        )
     if p in ("kimi-coding", "kimi"):
         return is_usable_secret(env_map.get("KIMI_API_KEY")) or is_usable_secret(env_map.get("KIMI_CODING_API_KEY"))
     if p == "minimax":
@@ -1061,6 +1255,7 @@ def configure_hermes_yaml(
     hermes_home: Path,
     repo_root: Path | None = None,
     include_github_models_fallback: bool = False,
+    allow_unverified: bool = False,
 ) -> ConfigBuildResult:
     """Update a Hermes config dict in-place (preserving ruamel comments when present)."""
     cfg = existing_cfg if isinstance(existing_cfg, dict) else {}
@@ -1083,29 +1278,33 @@ def configure_hermes_yaml(
             for ek, ev in extra.items():
                 entry.setdefault(ek, ev)
 
-    if is_usable_secret(env_map.get("GROQ_API_KEY")):
+    if is_usable_secret(env_map.get("GROQ_API_KEY")) and (allow_unverified or not _provider_failed_auth("groq", probe)):
         _merge_provider(
             "groq",
             (env_map.get("GROQ_BASE_URL") or "https://api.groq.com/openai/v1").rstrip("/"),
             "GROQ_API_KEY",
         )
-    if is_usable_secret(env_map.get("OPENAI_API_KEY")) and not _looks_like_openrouter_key(env_map.get("OPENAI_API_KEY")):
+    if (
+        is_usable_secret(env_map.get("OPENAI_API_KEY"))
+        and not _looks_like_openrouter_key(env_map.get("OPENAI_API_KEY"))
+        and (allow_unverified or not _provider_failed_auth("openai-direct", probe))
+    ):
         _merge_provider(
             "openai-direct",
             (env_map.get("OPENAI_BASE_URL") or "https://api.openai.com/v1").rstrip("/"),
             "OPENAI_API_KEY",
         )
-    if is_usable_secret(env_map.get("CEREBRAS_API_KEY")):
+    if is_usable_secret(env_map.get("CEREBRAS_API_KEY")) and (allow_unverified or not _provider_failed_auth("cerebras", probe)):
         _merge_provider("cerebras", "https://api.cerebras.ai/v1", "CEREBRAS_API_KEY")
-    if is_usable_secret(env_map.get("SAMBANOVA_API_KEY")):
+    if is_usable_secret(env_map.get("SAMBANOVA_API_KEY")) and (allow_unverified or not _provider_failed_auth("sambanova", probe)):
         _merge_provider("sambanova", "https://api.sambanova.ai/v1", "SAMBANOVA_API_KEY")
-    if is_usable_secret(env_map.get("MISTRAL_API_KEY")):
+    if is_usable_secret(env_map.get("MISTRAL_API_KEY")) and (allow_unverified or not _provider_failed_auth("mistral", probe)):
         _merge_provider(
             "mistral",
             (env_map.get("MISTRAL_BASE_URL") or "https://api.mistral.ai/v1").rstrip("/"),
             "MISTRAL_API_KEY",
         )
-    if is_usable_secret(env_map.get("TOGETHER_API_KEY")):
+    if is_usable_secret(env_map.get("TOGETHER_API_KEY")) and (allow_unverified or not _provider_failed_auth("together", probe)):
         _merge_provider("together", "https://api.together.xyz/v1", "TOGETHER_API_KEY")
 
     gh_models_env = (
@@ -1113,7 +1312,7 @@ def configure_hermes_yaml(
         if is_usable_secret(env_map.get("GITHUB_MODELS_TOKEN"))
         else ("GITHUB_TOKEN" if is_usable_secret(env_map.get("GITHUB_TOKEN")) else None)
     )
-    if gh_models_env:
+    if gh_models_env and (allow_unverified or not _provider_failed_auth("github-models", probe)):
         _merge_provider("github-models", "https://models.github.ai/inference", gh_models_env)
 
     if probe.ollama_models or is_usable_secret(env_map.get("OLLAMA_HOST")):
@@ -1123,6 +1322,28 @@ def configure_hermes_yaml(
         if not ollama_url.startswith(("http://", "https://")):
             ollama_url = f"http://{ollama_url}"
         _merge_provider("ollama-local", ollama_url, None, {"request_timeout_seconds": 300})
+
+    if probe.lmstudio_base_url and not any(
+        host in probe.lmstudio_base_url for host in ("127.0.0.1", "localhost")
+    ):
+        lm_key_env = "LM_API_KEY" if is_usable_secret(env_map.get("LM_API_KEY")) else None
+        _merge_provider("lmstudio", probe.lmstudio_base_url, lm_key_env)
+
+    # Track any keys that failed explicit auth (HTTP 401/403)
+    skipped_unverified: list[str] = []
+    if not allow_unverified:
+        skipped_unverified = sorted(
+            k
+            for k, st in probe.statuses.items()
+            if isinstance(st, dict)
+            and not st.get("ok")
+            and st.get("status_code") in (401, 403)
+            and (
+                k != "github-models"
+                or is_usable_secret(env_map.get("GITHUB_MODELS_TOKEN"))
+                or include_github_models_fallback
+            )
+        )
 
     # 2. Primary model verification / selection
     raw_model = cfg.get("model")
@@ -1164,19 +1385,30 @@ def configure_hermes_yaml(
     keep_existing_primary = False
     if existing_prov and existing_prov.lower() != "auto":
         keep_existing_primary = _provider_has_credentials(
-            existing_prov, env_map, auth_providers, providers, probe
+            existing_prov,
+            env_map,
+            auth_providers,
+            providers,
+            probe,
+            allow_unverified=allow_unverified,
         ) and bool(existing_model)
     elif existing_model:
         # "auto" (or omitted provider) with an OpenRouter-style slug only works when OpenRouter or Nous is available
         if "/" in existing_model:
             keep_existing_primary = (
-                _provider_has_credentials("openrouter", env_map, auth_providers, providers, probe)
+                _provider_has_credentials(
+                    "openrouter", env_map, auth_providers, providers, probe, allow_unverified=allow_unverified
+                )
                 or "nous" in auth_providers
             )
         elif existing_model.startswith("claude-"):
-            keep_existing_primary = _provider_has_credentials("anthropic", env_map, auth_providers, providers, probe)
+            keep_existing_primary = _provider_has_credentials(
+                "anthropic", env_map, auth_providers, providers, probe, allow_unverified=allow_unverified
+            )
         elif existing_model.startswith("gemini-"):
-            keep_existing_primary = _provider_has_credentials("gemini", env_map, auth_providers, providers, probe)
+            keep_existing_primary = _provider_has_credentials(
+                "gemini", env_map, auth_providers, providers, probe, allow_unverified=allow_unverified
+            )
 
     if keep_existing_primary:
         primary_provider = existing_prov or "auto"
@@ -1201,7 +1433,13 @@ def configure_hermes_yaml(
             "lmstudio",
         )
         chosen_prov = next(
-            (p for p in priority_order if _provider_has_credentials(p, env_map, auth_providers, providers, probe)),
+            (
+                p
+                for p in priority_order
+                if _provider_has_credentials(
+                    p, env_map, auth_providers, providers, probe, allow_unverified=allow_unverified
+                )
+            ),
             "openrouter",
         )
         primary_provider = chosen_prov
@@ -1223,13 +1461,13 @@ def configure_hermes_yaml(
         ("openai-direct", (probe.statuses.get("openai-direct") or {}).get("recommended_model") or "gpt-4.1"),
         ("openrouter", "anthropic/claude-sonnet-4.6"),
         ("deepseek", (probe.statuses.get("deepseek") or {}).get("recommended_model") or "deepseek-chat"),
-        ("xai", "grok-3"),
-        ("zai", "glm-5"),
-        ("kimi-coding", "kimi-k2.5"),
+        ("xai", (probe.statuses.get("xai") or {}).get("recommended_model") or "grok-3"),
+        ("zai", (probe.statuses.get("zai") or {}).get("recommended_model") or "glm-5"),
+        ("kimi-coding", (probe.statuses.get("kimi-coding") or {}).get("recommended_model") or "kimi-k2.5"),
         ("minimax", "MiniMax-M2.5"),
     )
     for pid, mod in frontier_candidates:
-        if _provider_has_credentials(pid, env_map, auth_providers, providers, probe):
+        if _provider_has_credentials(pid, env_map, auth_providers, providers, probe, allow_unverified=allow_unverified):
             candidate_fallbacks.append((pid, mod))
 
     # Tier 2: Free-tier / direct cloud providers when keyed
@@ -1243,17 +1481,18 @@ def configure_hermes_yaml(
         ("huggingface", "Qwen/Qwen3.5-72B-Instruct"),
     )
     for pid, mod in free_cloud_candidates:
-        if _provider_has_credentials(pid, env_map, auth_providers, providers, probe):
+        if _provider_has_credentials(pid, env_map, auth_providers, providers, probe, allow_unverified=allow_unverified):
             candidate_fallbacks.append((pid, mod))
 
     # GitHub Models fallback only when explicitly verified via GITHUB_MODELS_TOKEN or flag
-    if is_usable_secret(env_map.get("GITHUB_MODELS_TOKEN")) or (
-        include_github_models_fallback and is_usable_secret(env_map.get("GITHUB_TOKEN"))
-    ):
+    if (
+        is_usable_secret(env_map.get("GITHUB_MODELS_TOKEN"))
+        or (include_github_models_fallback and is_usable_secret(env_map.get("GITHUB_TOKEN")))
+    ) and (allow_unverified or not _provider_failed_auth("github-models", probe)):
         candidate_fallbacks.append(("github-models", "openai/gpt-4.1"))
 
     # Tier 3: OpenRouter :free failover rungs (works even with $0 credit balance)
-    if _provider_has_credentials("openrouter", env_map, auth_providers, providers, probe):
+    if _provider_has_credentials("openrouter", env_map, auth_providers, providers, probe, allow_unverified=allow_unverified):
         for free_mod in probe.openrouter_free_models:
             candidate_fallbacks.append(("openrouter", free_mod))
 
@@ -1274,7 +1513,9 @@ def configure_hermes_yaml(
             if isinstance(entry, dict):
                 ep = str(entry.get("provider") or "").strip()
                 em = str(entry.get("model") or "").strip()
-                if ep and em and _provider_has_credentials(ep, env_map, auth_providers, providers, probe):
+                if ep and em and _provider_has_credentials(
+                    ep, env_map, auth_providers, providers, probe, allow_unverified=allow_unverified
+                ):
                     candidate_fallbacks.append((ep, em))
 
     # Deduplicate and exclude primary
@@ -1303,6 +1544,7 @@ def configure_hermes_yaml(
     web_cfg.setdefault("backend", "")
     web_cfg.setdefault("keyless_fallback", True)
     web_cfg.setdefault("keyless_rescue", True)
+    web_probe_map = {"BRAVE_SEARCH_API_KEY": "brave-search", "FIRECRAWL_API_KEY": "firecrawl"}
     active_web_keys = [
         k for k in (
             "FIRECRAWL_API_KEY", "EXA_API_KEY", "TAVILY_API_KEY",
@@ -1310,26 +1552,41 @@ def configure_hermes_yaml(
             "KEENABLE_API_KEY", "SEARXNG_URL",
         )
         if is_usable_secret(env_map.get(k))
+        and (allow_unverified or not (k in web_probe_map and _provider_failed_auth(web_probe_map[k], probe)))
     ]
 
     tts_cfg = _ensure_section(cfg, "tts")
+    eleven_ok = is_usable_secret(env_map.get("ELEVENLABS_API_KEY")) and (
+        allow_unverified or not _provider_failed_auth("elevenlabs", probe)
+    )
     if not str(tts_cfg.get("provider") or "").strip():
-        tts_cfg["provider"] = "elevenlabs" if is_usable_secret(env_map.get("ELEVENLABS_API_KEY")) else "edge"
+        tts_cfg["provider"] = "elevenlabs" if eleven_ok else "edge"
+    elif tts_cfg.get("provider") == "elevenlabs" and not eleven_ok and _provider_failed_auth("elevenlabs", probe):
+        tts_cfg["provider"] = "edge"
 
     stt_cfg = _ensure_section(cfg, "stt")
     stt_cfg["enabled"] = True
-    if not str(stt_cfg.get("provider") or "").strip() and is_usable_secret(env_map.get("GROQ_API_KEY")):
+    groq_stt_ok = is_usable_secret(env_map.get("GROQ_API_KEY")) and (
+        allow_unverified or not _provider_failed_auth("groq", probe)
+    )
+    if not str(stt_cfg.get("provider") or "").strip() and groq_stt_ok:
         stt_cfg["provider"] = "groq"
+    elif stt_cfg.get("provider") == "groq" and not groq_stt_ok and _provider_failed_auth("groq", probe):
+        stt_cfg.pop("provider", None)
     stt_local = _ensure_section(stt_cfg, "local")
     stt_local.setdefault("model", "base")
 
     image_cfg = _ensure_section(cfg, "image_gen")
     if not str(image_cfg.get("provider") or "").strip() and not is_usable_secret(env_map.get("FAL_KEY")):
-        if _provider_has_credentials("openrouter", env_map, auth_providers, providers, probe):
+        if _provider_has_credentials(
+            "openrouter", env_map, auth_providers, providers, probe, allow_unverified=allow_unverified
+        ):
             image_cfg["provider"] = "openrouter"
         elif is_usable_secret(env_map.get("DEEPINFRA_API_KEY")):
             image_cfg["provider"] = "deepinfra"
-        elif _provider_has_credentials("openai-direct", env_map, auth_providers, providers, probe):
+        elif _provider_has_credentials(
+            "openai-direct", env_map, auth_providers, providers, probe, allow_unverified=allow_unverified
+        ):
             image_cfg["provider"] = "openai"
 
     # 6. terminal.env_passthrough & terminal.client_env_passthrough
@@ -1367,6 +1624,7 @@ def configure_hermes_yaml(
         client_passthrough_vars=client_passthrough_vars,
         fallback_chain=fallback_chain,
         active_web_keys=active_web_keys,
+        skipped_unverified=skipped_unverified,
     )
 
 
@@ -1607,11 +1865,15 @@ def build_summary_payload(
         for var, desc, url in FREE_API_CHECKLIST
         if not is_usable_secret(dotenv_res.env_map.get(var))
     ]
+    wsl_flag = is_wsl()
     return {
         "mode": mode,
+        "wsl_detected": wsl_flag,
+        "wsl_host_ip": get_wsl_windows_host_ip() if wsl_flag else None,
         "hermes_home": str(hermes_home),
         "primary": {"provider": cfg_res.primary_provider, "model": cfg_res.primary_model},
         "fallback_chain": cfg_res.fallback_chain,
+        "skipped_unverified": cfg_res.skipped_unverified,
         "custom_providers": sorted((cfg_res.config.get("providers") or {}).keys()),
         "web": {
             "backend": (cfg_res.config.get("web") or {}).get("backend", ""),
@@ -1634,6 +1896,9 @@ def build_summary_payload(
 
 def print_human_report(summary: dict[str, Any]) -> None:
     print(f"\n=== Hermes API Doctor & Setup ({summary['mode']}) ===")
+    if summary.get("wsl_detected"):
+        host_ip = summary.get("wsl_host_ip") or "loopback/mirrored"
+        print(f"Environment:        WSL2 (Windows host IP: {host_ip})")
     print(f"Hermes home:        {summary['hermes_home']}")
     print(f"Primary model:      {summary['primary']['provider']} -> {summary['primary']['model']}")
 
@@ -1644,6 +1909,10 @@ def print_human_report(summary: dict[str, Any]) -> None:
             print(f"  {idx:2d}. {item['provider']} -> {item['model']}")
     else:
         print("Fallback chain:     (none — add at least one key in ~/.hermes/.env)")
+
+    skipped = summary.get("skipped_unverified") or []
+    if skipped:
+        print(f"Skipped (auth failed 401/403): {', '.join(skipped)}")
 
     print(f"Custom providers:   {', '.join(summary['custom_providers']) or '(none)'}")
     web_info = summary["web"]
@@ -1667,7 +1936,12 @@ def print_human_report(summary: dict[str, Any]) -> None:
     if summary["probe_statuses"]:
         print("\nLive endpoint checks (names/status only):")
         for name, st in sorted(summary["probe_statuses"].items()):
-            state = "OK" if st.get("ok") else f"FAIL ({st.get('error', 'unknown')})"
+            if st.get("ok"):
+                state = "VERIFIED"
+            elif st.get("status_code") in (401, 403):
+                state = f"AUTH FAILED ({st.get('error', 'HTTP ' + str(st.get('status_code')))})"
+            else:
+                state = f"WARN ({st.get('error', 'unknown')})"
             extra = f" -> {st['recommended_model']}" if st.get("recommended_model") else ""
             print(f"  - {name}: {state}{extra}")
 
@@ -1705,8 +1979,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--import-env",
         action="append",
         default=[],
-        type=Path,
-        help="Additional .env file to merge non-empty variables from (repeatable).",
+        type=str,
+        help="Additional .env file to merge non-empty variables from (repeatable; supports Windows paths under WSL).",
     )
     parser.add_argument(
         "--import-shell-env",
@@ -1719,6 +1993,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action=argparse.BooleanOptionalAction,
         default=True,
         help="Run read-only GET probes for live models and local servers (default: True).",
+    )
+    parser.add_argument(
+        "--allow-unverified",
+        action="store_true",
+        default=False,
+        help="Still wire providers whose probe failed auth (HTTP 401/403).",
     )
     parser.add_argument(
         "--install-extras",
@@ -1776,7 +2056,7 @@ def main(argv: list[str] | None = None) -> int:
     config_path = hermes_home / "config.yaml"
     skill_path = hermes_home / "skills" / SKILL_DIR_NAME / "SKILL.md"
 
-    import_paths = [p.expanduser().resolve() for p in args.import_env if p.expanduser().exists()]
+    import_paths = [resolved for p in args.import_env if (resolved := resolve_import_path(p)).exists()]
     dotenv_res = sync_and_normalize_dotenv(
         dotenv_path,
         import_env_paths=import_paths,
@@ -1800,6 +2080,7 @@ def main(argv: list[str] | None = None) -> int:
         hermes_home=hermes_home,
         repo_root=repo_root,
         include_github_models_fallback=args.include_github_models_fallback,
+        allow_unverified=args.allow_unverified,
     )
 
     installed_extras: list[str] = []

@@ -9,12 +9,16 @@ RAW_BASE_URL="${HERMES_API_SETUP_BASE_URL:-https://raw.githubusercontent.com/eri
 
 SKIP_UPDATE=0
 IS_READONLY=0
+VERIFY_LIVE=0
 FORWARD_ARGS=()
 
 for arg in "$@"; do
   case "$arg" in
     --skip-update)
       SKIP_UPDATE=1
+      ;;
+    --verify-live)
+      VERIFY_LIVE=1
       ;;
     --doctor-only|--dry-run)
       IS_READONLY=1
@@ -25,6 +29,10 @@ for arg in "$@"; do
       ;;
   esac
 done
+
+if [[ -n "${WSL_DISTRO_NAME:-}" ]] || [[ -n "${WSL_INTEROP:-}" ]]; then
+  echo "Detected WSL environment (${WSL_DISTRO_NAME:-WSL}); enabling Windows-host model discovery and BOM-safe .env handling."
+fi
 
 # Resolve script directory if running from disk (may be empty under `curl | bash`)
 SCRIPT_DIR=""
@@ -99,6 +107,11 @@ fi
 "$PYTHON_BIN" "$SETUP_PY" --hermes-home "$HERMES_HOME" "${FORWARD_ARGS[@]+"${FORWARD_ARGS[@]}"}"
 
 if [[ "$IS_READONLY" -eq 0 ]] && command -v hermes >/dev/null 2>&1; then
-  echo "Running 'hermes fallback check' to verify configured fallback routes..."
-  hermes fallback check || true
+  if [[ "$VERIFY_LIVE" -eq 1 ]]; then
+    echo "Running 'hermes fallback check --live' to end-to-end verify every fallback route..."
+    hermes fallback check --live || true
+  else
+    echo "Running 'hermes fallback check' to verify configured fallback routes..."
+    hermes fallback check || true
+  fi
 fi

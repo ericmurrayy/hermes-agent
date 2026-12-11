@@ -362,3 +362,156 @@ class TestIdempotencyAndCommentPreservation:
         assert second_env_text == first_env_text
         assert second_env_text.count(setup_mod.CHECKLIST_START) == 1
         assert second_env_text.count(setup_mod.CHECKLIST_END) == 1
+
+
+class TestVerifiedKeyGating:
+    def test_auth_failed_401_403_excluded_while_transient_503_kept(self, tmp_path: Path) -> None:
+        hermes_home = tmp_path / "hermes"
+        hermes_home.mkdir()
+        (hermes_home / ".env").write_text(
+            "\n".join(
+                [
+                    "ANTHROPIC_API_KEY=sk-ant-expired",
+                    "GROQ_API_KEY=gsk-valid-key",
+                    "DEEPSEEK_API_KEY=sk-ds-transient",
+                    "ELEVENLABS_API_KEY=el-expired",
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+
+        mock_probe = setup_mod.ProbeReport(
+            statuses={
+                "anthropic": {"ok": False, "status_code": 401, "error": "HTTP 401"},
+                "groq": {"ok": True, "status_code": 200, "recommended_model": "llama-3.3-70b-versatile"},
+                "deepseek": {"ok": False, "status_code": 503, "error": "HTTP 503"},
+                "elevenlabs": {"ok": False, "status_code": 403, "error": "HTTP 403"},
+            }
+        )
+
+        with patch.object(setup_mod, "probe_endpoints", return_value=mock_probe):
+            rc = setup_mod.main(
+                ["--hermes-home", str(hermes_home), "--no-import-shell-env", "--json"]
+            )
+        assert rc == 0
+
+        cfg = yaml.safe_load((hermes_home / "config.yaml").read_text(encoding="utf-8"))
+        # Primary should NOT be anthropic (401); deepseek (503) is kept over groq by priority order
+        assert cfg["model"]["provider"] != "anthropic"
+        fb_providers = [entry["provider"] for entry in cfg["fallback_providers"]]
+        assert "anthropic" not in fb_providers
+        assert "groq" in fb_providers or cfg["model"]["provider"] == "groq"
+        assert "deepseek" in fb_providers or cfg["model"]["provider"] == "deepseek"
+        # ElevenLabs failed 403 -> TTS stays on free edge
+        assert cfg["tts"]["provider"] == "edge"
+
+        # Now verify --allow-unverified overrides the 401/403 gate
+        (hermes_home / "config.yaml").unlink()
+        with patch.object(setup_mod, "probe_endpoints", return_value=mock_probe):
+            rc2 = setup_mod.main(
+                ["--hermes-home", str(hermes_home), "--no-import-shell-env", "--allow-unverified"]
+            )
+        assert rc2 == 0
+        cfg2 = yaml.safe_load((hermes_home / "config.yaml").read_text(encoding="utf-8"))
+        assert cfg2["model"]["provider"] == "anthropic"
+        assert cfg2["tts"]["provider"] == "elevenlabs"
+
+    def test_skipped_unverified_reported_in_summary(self, tmp_path: Path) -> None:
+        hermes_home = tmp_path / "hermes"
+        hermes_home.mkdir()
+        (hermes_home / ".env").write_text(
+            "ANTHROPIC_API_KEY=sk-ant-expired\nGROQ_API_KEY=gsk-valid-key\n",
+            encoding="utf-8",
+        )
+        mock_probe = setup_mod.ProbeReport(
+            statuses={
+                "anthropic": {"ok": False, "status_code": 401, "error": "HTTP 401"},
+                "groq": {"ok": True, "status_code": 200, "recommended_model": "llama-3.3-70b-versatile"},
+            }
+        )
+        cfg_res = setup_mod.configure_hermes_yaml(
+            {},
+            {"ANTHROPIC_API_KEY": "sk-ant-expired", "GROQ_API_KEY": "gsk-valid-key"},
+            mock_probe,
+            hermes_home=hermes_home,
+        )
+        assert cfg_res.primary_provider == "groq"
+        assert cfg_res.skipped_unverified == ["anthropic"]
+
+
+class TestWsl2Support:
+    def test_wsl2_windows_host_discovery_and_bom_crlf_dotenv(self, tmp_path: Path) -> None:
+        dotenv_path = tmp_path / ".env"
+        # Write UTF-8 BOM + CRLF as Windows editors often produce
+        dotenv_bytes = b"\xef\xbb\xbfGROQ_API_KEY=gsk-bom-test\r\nSEMRUSH_API_KEY=semrush-crlf\r\n"
+        dotenv_path.write_bytes(dotenv_bytes)
+
+        parsed, _ = setup_mod.parse_dotenv_file(dotenv_path)
+        assert "GROQ_API_KEY" in parsed
+        assert "\ufeffGROQ_API_KEY" not in parsed
+        assert parsed["GROQ_API_KEY"] == "gsk-bom-test"
+        assert parsed["SEMRUSH_API_KEY"] == "semrush-crlf"
+
+        def _fake_get(url: str, headers: dict | None = None, timeout: float = 4.0):
+            if url == "http://172.20.0.1:11434/api/tags":
+                return 200, {"models": [{"name": "qwen3:8b"}]}, ""
+            if url == "http://172.20.0.1:1234/v1/models":
+                return 200, {"data": [{"id": "local-coder-7b"}]}, ""
+            return 0, None, "ConnectionRefusedError"
+
+        with (
+            patch.object(setup_mod, "is_wsl", return_value=True),
+            patch.object(setup_mod, "get_wsl_windows_host_ip", return_value="172.20.0.1"),
+            patch.object(setup_mod, "_http_get_json", side_effect=_fake_get),
+        ):
+            probe = setup_mod.probe_endpoints({}, enabled=True)
+            cfg_res = setup_mod.configure_hermes_yaml({}, {}, probe, hermes_home=tmp_path)
+
+            with patch.object(setup_mod.subprocess, "run", side_effect=OSError("no wslpath")):
+                win_path = setup_mod.resolve_import_path(r"C:\Users\eric\project\.env")
+            assert str(win_path) == "/mnt/c/Users/eric/project/.env"
+
+        assert probe.ollama_base_url == "http://172.20.0.1:11434/v1"
+        assert probe.lmstudio_base_url == "http://172.20.0.1:1234/v1"
+        assert cfg_res.config["providers"]["ollama-local"]["base_url"] == "http://172.20.0.1:11434/v1"
+        assert cfg_res.config["providers"]["lmstudio"]["base_url"] == "http://172.20.0.1:1234/v1"
+
+
+class TestExpandedProbes:
+    def test_expanded_tool_and_business_probes_record_status_without_leaking_secrets(self) -> None:
+        canary = "sk-canary-secret-never-appear-999"
+        env_map = {
+            "XAI_API_KEY": f"xai-{canary}",
+            "ELEVENLABS_API_KEY": f"el-{canary}",
+            "SUPABASE_URL": "https://demo.supabase.co",
+            "SUPABASE_SERVICE_ROLE_KEY": f"sb-{canary}",
+            "STRIPE_SECRET_KEY": f"rk-{canary}",
+            "GOOGLE_PLACES_API_KEY": f"gp-{canary}",
+            "GOOGLE_PLACE_ID": "ChIJDemoPlaceId",
+        }
+
+        def _fake_get(url: str, headers: dict | None = None, timeout: float = 4.0):
+            if url == "https://openrouter.ai/api/v1/models":
+                return 200, {"data": []}, ""
+            if url == "https://api.x.ai/v1/models":
+                return 200, {"data": [{"id": "grok-3"}]}, ""
+            if url == "https://api.elevenlabs.io/v1/user":
+                return 200, {"subscription": {}}, ""
+            if url == "https://demo.supabase.co/rest/v1/":
+                return 200, {}, ""
+            if url == "https://api.stripe.com/v1/balance":
+                return 200, {"available": []}, ""
+            if url == "https://places.googleapis.com/v1/places/ChIJDemoPlaceId":
+                return 200, {"id": "ChIJDemoPlaceId"}, ""
+            return 0, None, "UnexpectedURL"
+
+        with patch.object(setup_mod, "_http_get_json", side_effect=_fake_get):
+            probe = setup_mod.probe_endpoints(env_map, enabled=True)
+
+        for key in ("xai", "elevenlabs", "supabase", "stripe", "google-places"):
+            assert probe.statuses[key]["ok"] is True
+            assert probe.statuses[key]["status_code"] == 200
+
+        assert canary not in repr(probe.statuses)
+
