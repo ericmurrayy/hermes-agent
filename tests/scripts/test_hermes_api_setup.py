@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import json
 import os
 import stat
+import subprocess
 import sys
 from pathlib import Path
 from unittest.mock import patch
@@ -580,5 +582,236 @@ class TestAutoDiscoverEnv:
         assert "NODE_ENV" not in res.env_map
         assert "IGNORED_NM_API_KEY" not in res.env_map
         assert "IGNORED_APPDATA_API_KEY" not in res.env_map
+
+
+class TestInternalEnvBlocklist:
+    def test_blocks_copilot_browser_terminal_and_debug_vars(self, tmp_path: Path) -> None:
+        env_map = {
+            "OPENROUTER_API_KEY": "sk-or-v1-test-openrouter",
+            "COPILOT_GITHUB_TOKEN": "gho_copilot_internal",
+            "BROWSERBASE_PROXIES": "true",
+            "BROWSERBASE_ADVANCED_STEALTH": "true",
+            "BROWSER_INACTIVITY_TIMEOUT": "120",
+            "BROWSER_SESSION_TIMEOUT": "600",
+            "TERMINAL_TIMEOUT": "90",
+            "TERMINAL_LIFETIME_SECONDS": "300",
+            "TERMINAL_MODAL_IMAGE": "ubuntu:24.04",
+            "WEB_TOOLS_DEBUG": "1",
+            "VISION_TOOLS_DEBUG": "1",
+            "MOA_TOOLS_DEBUG": "1",
+            "IMAGE_TOOLS_DEBUG": "1",
+            "RL_API_URL": "https://rl.internal.local",
+            "CONTEXT_COMPRESSION_MODEL": "openrouter/free",
+            "STT_MODEL": "base",
+            "YOUTUBE_API_KEY": "AIzaYoutubeReal",
+            "SUPABASE_SERVICE_ROLE_KEY": "sb-service-role-real",
+            "APP_FEATURE_FLAG": "enabled",
+        }
+        res = setup_mod.configure_hermes_yaml(
+            {},
+            env_map,
+            setup_mod.ProbeReport(),
+            hermes_home=tmp_path,
+            repo_root=REPO_ROOT,
+        )
+
+        blocked_keys = {
+            "COPILOT_GITHUB_TOKEN",
+            "BROWSERBASE_PROXIES",
+            "BROWSERBASE_ADVANCED_STEALTH",
+            "BROWSER_INACTIVITY_TIMEOUT",
+            "BROWSER_SESSION_TIMEOUT",
+            "TERMINAL_TIMEOUT",
+            "TERMINAL_LIFETIME_SECONDS",
+            "TERMINAL_MODAL_IMAGE",
+            "WEB_TOOLS_DEBUG",
+            "VISION_TOOLS_DEBUG",
+            "MOA_TOOLS_DEBUG",
+            "IMAGE_TOOLS_DEBUG",
+            "RL_API_URL",
+            "CONTEXT_COMPRESSION_MODEL",
+            "STT_MODEL",
+        }
+        assert blocked_keys.isdisjoint(set(res.passthrough_vars))
+        assert blocked_keys.isdisjoint(set(res.client_passthrough_vars))
+        assert "YOUTUBE_API_KEY" in res.passthrough_vars
+        assert "SUPABASE_SERVICE_ROLE_KEY" in res.passthrough_vars
+        assert "APP_FEATURE_FLAG" in res.client_passthrough_vars
+
+
+class TestNvidiaNonChatModelFiltering:
+    def test_skips_starcoder_and_prefers_nemotron_ultra(self) -> None:
+        assert setup_mod._is_non_chat_model("bigcode/starcoder2-15b") is True
+        assert setup_mod._is_non_chat_model("nvidia/nemotron-3-ultra-550b-a55b") is False
+
+        picked = setup_mod._pick_preferred_model(
+            [
+                "bigcode/starcoder2-15b",
+                "codellama/CodeLlama-7b-hf",
+                "meta/llama-3.3-70b-instruct",
+                "nvidia/nemotron-3-ultra-550b-a55b",
+            ],
+            ("nvidia/nemotron-3-ultra-550b-a55b", "meta/llama-3.3-70b-instruct"),
+        )
+        assert picked == "nvidia/nemotron-3-ultra-550b-a55b"
+
+        fallback_picked = setup_mod._pick_preferred_model(
+            ["bigcode/starcoder2-15b", "nvidia/guard-4b", "nvidia/custom-chat-70b"],
+            ("missing/model",),
+        )
+        assert fallback_picked == "nvidia/custom-chat-70b"
+
+    def test_nvidia_default_fallback_uses_nemotron_ultra(self, tmp_path: Path) -> None:
+        solo_res = setup_mod.configure_hermes_yaml(
+            {},
+            {"NVIDIA_API_KEY": "nvapi-test-key"},
+            setup_mod.ProbeReport(),
+            hermes_home=tmp_path,
+            repo_root=REPO_ROOT,
+        )
+        assert solo_res.primary_provider == "nvidia"
+        assert solo_res.primary_model == "nvidia/nemotron-3-ultra-550b-a55b"
+
+        res = setup_mod.configure_hermes_yaml(
+            {},
+            {"ANTHROPIC_API_KEY": "sk-ant-test-key", "NVIDIA_API_KEY": "nvapi-test-key"},
+            setup_mod.ProbeReport(),
+            hermes_home=tmp_path,
+            repo_root=REPO_ROOT,
+        )
+        assert {"provider": "nvidia", "model": "nvidia/nemotron-3-ultra-550b-a55b"} in res.fallback_chain
+
+
+class TestLiveFallbackPruning:
+    def test_prune_parses_noisy_stdout_nonzero_exit_and_keeps_valid_mismatches(self, tmp_path: Path) -> None:
+        cfg = {
+            "fallback_providers": [
+                {"provider": "openai-direct", "model": "gpt-4.1"},
+                {"provider": "deepseek", "model": "deepseek-flash"},
+                {"provider": "gemini", "model": "gemini-2.5-flash"},
+                {"provider": "nvidia", "model": "bigcode/starcoder2-15b"},
+                {"provider": "openrouter", "model": "openrouter/free"},
+                {"provider": "nvidia", "model": "nvidia/nemotron-3.5-super-vl-120b-a12b"},
+                {"provider": "venice", "model": "deepseek-v4-pro"},
+                {"provider": "ollama-local", "model": "qwen3.5-4b-64k:latest"},
+            ]
+        }
+        payload = {
+            "live": True,
+            "ready": False,
+            "results": [
+                {"provider": "openai-direct", "model": "gpt-4.1", "ready": False, "status": "live_billing"},
+                {"provider": "deepseek", "model": "deepseek-flash", "ready": False, "status": "live_billing"},
+                {"provider": "gemini", "model": "gemini-2.5-flash", "ready": False, "status": "live_rate_limit"},
+                {"provider": "nvidia", "model": "bigcode/starcoder2-15b", "ready": False, "status": "live_unknown"},
+                {
+                    "provider": "openrouter",
+                    "model": "openrouter/free",
+                    "ready": False,
+                    "status": "model_mismatch",
+                    "model_returned": "nvidia/nemotron-3.5-super-vl:free",
+                },
+                {
+                    "provider": "nvidia",
+                    "model": "nvidia/nemotron-3.5-super-vl-120b-a12b",
+                    "ready": False,
+                    "status": "model_mismatch",
+                    "model_returned": "private/nvidia/nemotron-3.5-super-120b-a12b",
+                },
+                {"provider": "venice", "model": "deepseek-v4-pro", "ready": True, "status": "ready"},
+                {"provider": "ollama-local", "model": "qwen3.5-4b-64k:latest", "ready": True, "status": "ready"},
+            ],
+        }
+        noisy_stdout = (
+            "hermes: source-update completion failed: an update is still running\n"
+            "⚠ install out of sync (venv: out of sync with uv.lock) — run `hermes pm install`\n"
+            + json.dumps(payload)
+        )
+
+        def fake_runner(cmd: list[str], env: dict[str, str], timeout: int) -> subprocess.CompletedProcess[str]:
+            assert cmd == ["hermes", "fallback", "check", "--live", "--json"]
+            assert env["HERMES_HOME"] == str(tmp_path)
+            return subprocess.CompletedProcess(args=cmd, returncode=1, stdout=noisy_stdout, stderr="")
+
+        pruned, warn = setup_mod.prune_fallbacks_with_live_check(
+            cfg,
+            hermes_home=tmp_path,
+            hermes_bin="hermes",
+            runner=fake_runner,
+        )
+
+        assert warn is None
+        assert pruned == [
+            {"provider": "openai-direct", "model": "gpt-4.1", "status": "live_billing"},
+            {"provider": "deepseek", "model": "deepseek-flash", "status": "live_billing"},
+            {"provider": "gemini", "model": "gemini-2.5-flash", "status": "live_rate_limit"},
+            {"provider": "nvidia", "model": "bigcode/starcoder2-15b", "status": "live_unknown"},
+        ]
+        assert cfg["fallback_providers"] == [
+            {"provider": "openrouter", "model": "openrouter/free"},
+            {"provider": "nvidia", "model": "nvidia/nemotron-3.5-super-vl-120b-a12b"},
+            {"provider": "venice", "model": "deepseek-v4-pro"},
+            {"provider": "ollama-local", "model": "qwen3.5-4b-64k:latest"},
+        ]
+
+    def test_cli_prune_live_rewrites_saved_config_and_json_summary(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        hermes_home = tmp_path / "hermes"
+        hermes_home.mkdir()
+        (hermes_home / ".env").write_text(
+            "ANTHROPIC_API_KEY=sk-ant-test-123\n"
+            "DEEPSEEK_API_KEY=sk-ds-test-456\n"
+            "NVIDIA_API_KEY=nvapi-test-789\n",
+            encoding="utf-8",
+        )
+        live_payload = {
+            "live": True,
+            "ready": False,
+            "results": [
+                {"provider": "deepseek", "model": "deepseek-chat", "ready": False, "status": "live_billing"},
+                {
+                    "provider": "nvidia",
+                    "model": "nvidia/nemotron-3-ultra-550b-a55b",
+                    "ready": True,
+                    "status": "ready",
+                },
+            ],
+        }
+
+        def fake_subprocess_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+            return subprocess.CompletedProcess(
+                args=cmd,
+                returncode=1,
+                stdout="startup warning\n" + json.dumps(live_payload),
+                stderr="",
+            )
+
+        with (
+            patch.object(setup_mod.shutil, "which", return_value="/usr/local/bin/hermes"),
+            patch.object(setup_mod.subprocess, "run", side_effect=fake_subprocess_run),
+        ):
+            rc = setup_mod.main([
+                "--hermes-home",
+                str(hermes_home),
+                "--no-probe",
+                "--no-import-shell-env",
+                "--prune-live",
+                "--json",
+            ])
+
+        assert rc == 0
+        summary = json.loads(capsys.readouterr().out)
+        assert summary["pruned_live_fallbacks"] == [
+            {"provider": "deepseek", "model": "deepseek-chat", "status": "live_billing"}
+        ]
+        assert summary["fallback_chain"] == [
+            {"provider": "nvidia", "model": "nvidia/nemotron-3-ultra-550b-a55b"}
+        ]
+        saved_cfg = yaml.safe_load((hermes_home / "config.yaml").read_text(encoding="utf-8"))
+        assert saved_cfg["fallback_providers"] == [
+            {"provider": "nvidia", "model": "nvidia/nemotron-3-ultra-550b-a55b"}
+        ]
+
 
 

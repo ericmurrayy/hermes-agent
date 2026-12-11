@@ -40,7 +40,8 @@ curl -fsSL https://raw.githubusercontent.com/ericmurrayy/hermes-agent/main/scrip
 | `--no-import-shell-env` | Skip importing matching API vars from the current shell environment |
 | `--no-probe` | Skip live read-only HTTP `GET` checks (uses curated offline defaults) |
 | `--allow-unverified` | Still wire providers whose read-only probe returned HTTP `401`/`403` |
-| `--verify-live` | Run `hermes fallback check --live` after configuring (shell wrapper flag) |
+| `--prune-live` | Run `hermes fallback check --live --json` after configuring and prune billing/rate-limit/404/auth failures from `fallback_providers` |
+| `--verify-live` | Run `hermes fallback check --live --json`, auto-prune broken/unfunded fallbacks (`--prune-live`), and print the final static check (shell wrapper flag) |
 | `--install-extras` | Install matching Hermes optional extras (`ddgs`, `edge-tts`, `anthropic`, `exa`, `firecrawl`, `parallel-web`, `fal`, `tts-premium`) |
 | `--include-github-models-fallback` | Include `github-models` in `fallback_providers` using `GITHUB_TOKEN` even if `GITHUB_MODELS_TOKEN` is unset |
 | `--skip-update` | Skip running `hermes update` before configuring (shell wrapper flag) |

@@ -19,6 +19,7 @@ for arg in "$@"; do
       ;;
     --verify-live)
       VERIFY_LIVE=1
+      FORWARD_ARGS+=("--prune-live")
       ;;
     --doctor-only|--dry-run)
       IS_READONLY=1
@@ -51,7 +52,7 @@ else
   SETUP_PY="$HERMES_HOME/bin/hermes_api_setup.py"
   FALLBACK_RAW_URL="https://raw.githubusercontent.com/ericmurrayy/hermes-agent/feat/hermes-api-doctor-and-free-fallbacks/scripts/hermes_api_setup.py"
   echo "Downloading hermes_api_setup.py to $SETUP_PY..."
-  if ! curl -fsSL "$RAW_BASE_URL/hermes_api_setup.py" -o "$SETUP_PY"; then
+  if ! curl -fsSL "$RAW_BASE_URL/hermes_api_setup.py" -o "$SETUP_PY" 2>/dev/null; then
     curl -fsSL "$FALLBACK_RAW_URL" -o "$SETUP_PY"
   fi
   chmod +x "$SETUP_PY"
@@ -108,10 +109,9 @@ fi
 
 if [[ "$IS_READONLY" -eq 0 ]] && command -v hermes >/dev/null 2>&1; then
   if [[ "$VERIFY_LIVE" -eq 1 ]]; then
-    echo "Running 'hermes fallback check --live' to end-to-end verify every fallback route..."
-    hermes fallback check --live || true
+    echo "Running 'hermes fallback check' to display final verified fallback routes..."
   else
     echo "Running 'hermes fallback check' to verify configured fallback routes..."
-    hermes fallback check || true
   fi
+  hermes fallback check || true
 fi

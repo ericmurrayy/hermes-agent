@@ -24,7 +24,7 @@ import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Callable, Iterable
 
 # =============================================================================
 # Constants & Registry Metadata (Single Source of Truth)
@@ -143,6 +143,9 @@ BLOCKED_PASSTHROUGH_EXACT: frozenset[str] = (KNOWN_HERMES_ENV_VARS - {"OLLAMA_HO
     "FEISHU_ENCRYPT_KEY", "FEISHU_VERIFICATION_TOKEN", "YUANBAO_APP_KEY",
     "BRV_API_KEY", "RETAINDB_API_KEY", "RETAINDB_BASE_URL",
     "TOOL_GATEWAY_USER_TOKEN", "TOOL_GATEWAY_DOMAIN", "TOOL_GATEWAY_SCHEME",
+    "COPILOT_GITHUB_TOKEN",
+    "WEB_TOOLS_DEBUG", "VISION_TOOLS_DEBUG", "MOA_TOOLS_DEBUG", "IMAGE_TOOLS_DEBUG",
+    "RL_API_URL",
 })
 
 BLOCKED_PASSTHROUGH_PREFIXES: tuple[str, ...] = (
@@ -160,6 +163,11 @@ BLOCKED_PASSTHROUGH_PREFIXES: tuple[str, ...] = (
     "GATEWAY_",
     "ANTIGRAVITY_",
     "JULES_",
+    "BROWSER_",
+    "BROWSERBASE_",
+    "TERMINAL_",
+    "CONTEXT_COMPRESSION_",
+    "STT_",
 )
 
 BLOCKED_PASSTHROUGH_SUFFIXES: tuple[str, ...] = (
@@ -851,13 +859,23 @@ def _http_get_json(
         return 0, None, type(exc).__name__
 
 
-def _is_embedding_model(model_id: str) -> bool:
+def _is_non_chat_model(model_id: str) -> bool:
     low = model_id.lower()
-    return any(tok in low for tok in ("embed", "bge-", "e5-", "rerank", "whisper", "tts", "moderation"))
+    return any(
+        tok in low
+        for tok in (
+            "embed", "bge-", "e5-", "rerank", "whisper", "tts", "moderation",
+            "starcoder", "codellama", "codegemma", "santa", "guard", "shield",
+            "reward", "parse", "ocr", "canary", "parakeet", "riva",
+        )
+    )
+
+
+_is_embedding_model = _is_non_chat_model
 
 
 def _pick_preferred_model(available: list[str], preferences: tuple[str, ...]) -> str | None:
-    cleaned = [m for m in available if m and not _is_embedding_model(m)]
+    cleaned = [m for m in available if m and not _is_non_chat_model(m)]
     if not cleaned:
         return None
     lower_map = {m.lower(): m for m in cleaned}
@@ -1011,7 +1029,14 @@ def probe_endpoints(env_map: dict[str, str], *, enabled: bool = True, timeout: f
         ("groq", ("GROQ_API_KEY",), (env_map.get("GROQ_BASE_URL") or "https://api.groq.com/openai/v1").rstrip("/"),
          ("llama-3.3-70b-versatile", "qwen/qwen3-32b", "openai/gpt-oss-120b", "llama-3.1-8b-instant")),
         ("nvidia", ("NVIDIA_API_KEY",), (env_map.get("NVIDIA_BASE_URL") or "https://integrate.api.nvidia.com/v1").rstrip("/"),
-         ("meta/llama-3.3-70b-instruct", "nvidia/llama-3.1-nemotron-ultra-253b-v1", "nvidia/llama-3.1-nemotron-70b-instruct")),
+         (
+             "nvidia/nemotron-3-ultra-550b-a55b",
+             "nvidia/nemotron-3.5-super-vl-120b-a12b",
+             "nvidia/llama-3.3-nemotron-super-49b-v1",
+             "meta/llama-3.3-70b-instruct",
+             "qwen/qwen3",
+             "deepseek-ai/",
+         )),
         ("deepseek", ("DEEPSEEK_API_KEY",), (env_map.get("DEEPSEEK_BASE_URL") or "https://api.deepseek.com").rstrip("/"),
          ("deepseek-chat", "deepseek-reasoner")),
         ("cerebras", ("CEREBRAS_API_KEY",), "https://api.cerebras.ai/v1",
@@ -1537,7 +1562,7 @@ def configure_hermes_yaml(
             "gemini": "gemini-2.5-flash",
             "deepseek": "deepseek-chat",
             "groq": "llama-3.3-70b-versatile",
-            "nvidia": "meta/llama-3.3-70b-instruct",
+            "nvidia": "nvidia/nemotron-3-ultra-550b-a55b",
             "huggingface": "Qwen/Qwen3.5-72B-Instruct",
             "cerebras": "llama-3.3-70b",
             "sambanova": "Meta-Llama-3.3-70B-Instruct",
@@ -1645,7 +1670,7 @@ def configure_hermes_yaml(
         ("cerebras", (probe.statuses.get("cerebras") or {}).get("recommended_model") or "llama-3.3-70b"),
         ("sambanova", (probe.statuses.get("sambanova") or {}).get("recommended_model") or "Meta-Llama-3.3-70B-Instruct"),
         ("mistral", (probe.statuses.get("mistral") or {}).get("recommended_model") or "mistral-small-latest"),
-        ("nvidia", (probe.statuses.get("nvidia") or {}).get("recommended_model") or "meta/llama-3.3-70b-instruct"),
+        ("nvidia", (probe.statuses.get("nvidia") or {}).get("recommended_model") or "nvidia/nemotron-3-ultra-550b-a55b"),
         ("huggingface", "Qwen/Qwen3.5-72B-Instruct"),
     )
     for pid, mod in free_cloud_candidates:
@@ -2015,6 +2040,123 @@ def install_matching_extras(
 
 
 # =============================================================================
+# Live Fallback Verification & Pruning
+# =============================================================================
+
+
+def _parse_fallback_check_json(raw_text: str) -> dict[str, Any] | None:
+    """Extract JSON payload from `hermes fallback check --live --json` output."""
+    if not raw_text:
+        return None
+    start = raw_text.find("{")
+    end = raw_text.rfind("}")
+    if start < 0 or end <= start:
+        return None
+    try:
+        parsed = json.loads(raw_text[start : end + 1])
+    except Exception:
+        return None
+    if not isinstance(parsed, dict) or not isinstance(parsed.get("results"), list):
+        return None
+    return parsed
+
+
+def _is_acceptable_live_result(entry: dict[str, Any]) -> bool:
+    """Return True when a fallback check route is live-usable."""
+    if entry.get("ready") is True:
+        return True
+    status = str(entry.get("status") or "").strip().lower()
+    if status != "model_mismatch":
+        return False
+    provider = str(entry.get("provider") or "").strip().lower()
+    requested = str(entry.get("model") or "").strip()
+    returned = str(entry.get("model_returned") or "").strip()
+    if not returned:
+        return False
+    req_low = requested.lower()
+    ret_low = returned.lower()
+    if provider == "openrouter" and req_low in ("openrouter/free", "openrouter/auto"):
+        return True
+    if ret_low.endswith("/" + req_low):
+        return True
+    req_prefix = req_low.split("/", 1)[0]
+    if ret_low.startswith("private/") and req_prefix and req_prefix in ret_low:
+        return True
+    return False
+
+
+def prune_fallbacks_with_live_check(
+    config: dict[str, Any],
+    *,
+    hermes_home: Path,
+    hermes_bin: str | None = None,
+    runner: Callable[[list[str], dict[str, str], int], subprocess.CompletedProcess[str]] | None = None,
+    timeout: int = 180,
+) -> tuple[list[dict[str, str]], str | None]:
+    """Run `hermes fallback check --live --json` and prune broken/unfunded fallbacks."""
+    fallbacks = config.get("fallback_providers")
+    if not isinstance(fallbacks, list) or not fallbacks:
+        return [], None
+
+    resolved_bin = hermes_bin or shutil.which("hermes")
+    if not resolved_bin and runner is None:
+        for candidate in (
+            Path.home() / ".local" / "bin" / "hermes",
+            hermes_home.parent / ".local" / "bin" / "hermes",
+        ):
+            if candidate.is_file() and os.access(candidate, os.X_OK):
+                resolved_bin = str(candidate)
+                break
+    if not resolved_bin and runner is None:
+        return [], "hermes binary not found on PATH; skipping live fallback pruning"
+
+    cmd = [resolved_bin or "hermes", "fallback", "check", "--live", "--json"]
+    env = {**os.environ, "HERMES_HOME": str(hermes_home)}
+    try:
+        if runner is not None:
+            proc = runner(cmd, env, timeout)
+        else:
+            proc = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return [], f"hermes fallback check --live --json timed out after {timeout}s; kept unpruned chain"
+    except Exception as exc:
+        return [], f"hermes fallback check --live --json failed ({type(exc).__name__}); kept unpruned chain"
+
+    payload = _parse_fallback_check_json(proc.stdout or "") or _parse_fallback_check_json(proc.stderr or "")
+    if payload is None:
+        return [], f"could not parse JSON from 'hermes fallback check --live --json' (exit {proc.returncode})"
+
+    verdicts: dict[tuple[str, str], dict[str, Any]] = {}
+    for entry in payload.get("results") or []:
+        if isinstance(entry, dict):
+            ep = str(entry.get("provider") or "").strip().lower()
+            em = str(entry.get("model") or "").strip().lower()
+            if ep and em:
+                verdicts[(ep, em)] = entry
+
+    kept: list[Any] = []
+    pruned: list[dict[str, str]] = []
+    for item in fallbacks:
+        if not isinstance(item, dict):
+            kept.append(item)
+            continue
+        prov = str(item.get("provider") or "").strip()
+        mod = str(item.get("model") or "").strip()
+        verdict = verdicts.get((prov.lower(), mod.lower()))
+        if verdict is not None and not _is_acceptable_live_result(verdict):
+            pruned.append({
+                "provider": prov,
+                "model": mod,
+                "status": str(verdict.get("status") or "failed"),
+            })
+        else:
+            kept.append(item)
+
+    fallbacks[:] = kept
+    return pruned, None
+
+
+# =============================================================================
 # Doctor / Diagnostic Summary Reporting (Strictly Secret-Free)
 # =============================================================================
 
@@ -2028,6 +2170,8 @@ def build_summary_payload(
     installed_extras: list[str],
     mode: str,
     discovered_env_files: list[str] | None = None,
+    pruned_live_fallbacks: list[dict[str, str]] | None = None,
+    prune_live_warning: str | None = None,
 ) -> dict[str, Any]:
     missing_free = [
         {"var": var, "service": desc, "url": url}
@@ -2043,6 +2187,8 @@ def build_summary_payload(
         "primary": {"provider": cfg_res.primary_provider, "model": cfg_res.primary_model},
         "fallback_chain": cfg_res.fallback_chain,
         "skipped_unverified": cfg_res.skipped_unverified,
+        "pruned_live_fallbacks": list(pruned_live_fallbacks or []),
+        "prune_live_warning": prune_live_warning,
         "custom_providers": sorted((cfg_res.config.get("providers") or {}).keys()),
         "web": {
             "backend": (cfg_res.config.get("web") or {}).get("backend", ""),
@@ -2083,6 +2229,13 @@ def print_human_report(summary: dict[str, Any]) -> None:
     skipped = summary.get("skipped_unverified") or []
     if skipped:
         print(f"Skipped (auth failed 401/403): {', '.join(skipped)}")
+
+    pruned = summary.get("pruned_live_fallbacks") or []
+    if pruned:
+        pruned_desc = ", ".join(f"{p['provider']}->{p['model']} ({p['status']})" for p in pruned)
+        print(f"Pruned live failures ({len(pruned)}): {pruned_desc}")
+    if summary.get("prune_live_warning"):
+        print(f"Live prune note:    {summary['prune_live_warning']}")
 
     print(f"Custom providers:   {', '.join(summary['custom_providers']) or '(none)'}")
     web_info = summary["web"]
@@ -2179,6 +2332,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Still wire providers whose probe failed auth (HTTP 401/403).",
     )
     parser.add_argument(
+        "--prune-live",
+        action="store_true",
+        default=False,
+        help="Run 'hermes fallback check --live --json' after writing config and prune unfunded/broken routes.",
+    )
+    parser.add_argument(
         "--install-extras",
         action="store_true",
         default=False,
@@ -2264,6 +2423,8 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     installed_extras: list[str] = []
+    pruned_live_fallbacks: list[dict[str, str]] = []
+    prune_live_warning: str | None = None
     mode = "doctor-only" if args.doctor_only else ("dry-run" if args.dry_run else "applied")
 
     if not args.doctor_only and not args.dry_run:
@@ -2287,6 +2448,21 @@ def main(argv: list[str] | None = None) -> int:
         if args.install_extras:
             installed_extras = install_matching_extras(dotenv_res.env_map, hermes_home, repo_root=repo_root)
 
+        if args.prune_live:
+            if not args.json:
+                print("Running 'hermes fallback check --live --json' to prune unfunded/broken fallbacks...")
+            pruned_live_fallbacks, prune_live_warning = prune_fallbacks_with_live_check(
+                cfg_res.config,
+                hermes_home=hermes_home,
+            )
+            if pruned_live_fallbacks:
+                cfg_res.fallback_chain = [
+                    {"provider": str(e.get("provider") or ""), "model": str(e.get("model") or "")}
+                    for e in (cfg_res.config.get("fallback_providers") or [])
+                    if isinstance(e, dict)
+                ]
+                save_yaml_roundtrip(config_path, cfg_res.config, backend=yaml_backend)
+
     summary = build_summary_payload(
         hermes_home=hermes_home,
         dotenv_res=dotenv_res,
@@ -2295,6 +2471,8 @@ def main(argv: list[str] | None = None) -> int:
         installed_extras=installed_extras,
         mode=mode,
         discovered_env_files=[str(p) for p in discovered_env_paths],
+        pruned_live_fallbacks=pruned_live_fallbacks,
+        prune_live_warning=prune_live_warning,
     )
     if args.json:
         print(json.dumps(summary, indent=2))
